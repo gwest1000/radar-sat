@@ -15,6 +15,40 @@ export type WebcamCatalog = {
 };
 export type WebcamGroup = { id: string; x: number; y: number; cameras: Webcam[] };
 
+export function webcamPreviewPlacement(width: number, height: number, x: number, y: number) {
+  const margin = 6;
+  const gap = 52;
+  const leftRoom = x - gap - margin;
+  const rightRoom = width - x - gap - margin;
+  const aboveRoom = y - gap - margin;
+  const belowRoom = height - y - gap - margin;
+  const sideRoom = Math.max(leftRoom, rightRoom);
+  const verticalRoom = Math.max(aboveRoom, belowRoom);
+  const panelWidth = Math.min(360, Math.max(0, width - 2 * margin));
+
+  // Place the panel on the roomier side, before clamping the other axis.
+  // Clamping both axes after placement can push the panel over the pointer.
+  if (sideRoom >= 240 || (sideRoom >= 120 && verticalRoom < 150)) {
+    const sideWidth = Math.min(panelWidth, sideRoom);
+    const maxHeight = Math.min(390, Math.max(0, height - 2 * margin));
+    return {
+      width: sideWidth,
+      left: rightRoom >= leftRoom ? x + gap : x - gap - sideWidth,
+      top: Math.max(margin, Math.min(y - 20, height - maxHeight - margin)),
+      maxHeight,
+    };
+  }
+  if (verticalRoom >= 64) {
+    return {
+      width: panelWidth,
+      left: Math.max(margin, Math.min(x - panelWidth / 2, width - panelWidth - margin)),
+      ...(belowRoom >= aboveRoom ? { top: y + gap } : { bottom: height - y + gap }),
+      maxHeight: verticalRoom,
+    };
+  }
+  return { width: panelWidth, left: margin, top: margin, maxHeight: Math.max(0, height - 2 * margin) };
+}
+
 // Screen-space binning runs only on region/size changes, never per loop frame.
 // Every camera remains accessible in its group's dropdown.
 export function groupWebcams(

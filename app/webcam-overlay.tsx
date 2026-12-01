@@ -1,7 +1,7 @@
 "use client";
 
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { groupWebcams, webcamPreviewUrl, WebcamCatalog } from "./webcam-data";
+import { groupWebcams, webcamPreviewPlacement, webcamPreviewUrl, WebcamCatalog } from "./webcam-data";
 
 export const WebcamOverlay = memo(function WebcamOverlay({ domain, viewport, visible }: {
   domain: string;
@@ -12,7 +12,7 @@ export const WebcamOverlay = memo(function WebcamOverlay({ domain, viewport, vis
   const [catalog, setCatalog] = useState<WebcamCatalog | null>(null);
   const [error, setError] = useState("");
   const [size, setSize] = useState({ width: 0, height: 0 });
-  const [active, setActive] = useState<string | null>(null);
+  const [active, setActive] = useState<{ id: string; offsetX: number; offsetY: number } | null>(null);
   const [cameraIndex, setCameraIndex] = useState(0);
   const [viewIndex, setViewIndex] = useState(0);
   const [openedAt, setOpenedAt] = useState(0);
@@ -23,12 +23,14 @@ export const WebcamOverlay = memo(function WebcamOverlay({ domain, viewport, vis
   const cancelClose = () => clearTimeout(closeTimer.current);
   const closeSoon = () => {
     clearTimeout(hoverTimer.current);
-    closeTimer.current = setTimeout(() => setActive(null), 220);
+    cancelClose();
+    // Leave time to cross the gap and reach the preview controls.
+    closeTimer.current = setTimeout(() => setActive(null), 500);
   };
-  const open = (id: string) => {
+  const open = (id: string, offsetX = 0, offsetY = 0) => {
     cancelClose();
     clearTimeout(hoverTimer.current);
-    setActive(id); setCameraIndex(0); setViewIndex(0);
+    setActive({ id, offsetX, offsetY }); setCameraIndex(0); setViewIndex(0);
     setOpenedAt(Date.now()); setImageFailed(false);
   };
   useEffect(() => {
@@ -54,12 +56,14 @@ export const WebcamOverlay = memo(function WebcamOverlay({ domain, viewport, vis
   useEffect(() => () => { clearTimeout(hoverTimer.current); clearTimeout(closeTimer.current); }, []);
   const groups = useMemo(() => catalog && size.width
     ? groupWebcams(catalog, domain, viewport, size.width, size.height) : [], [catalog, domain, viewport, size]);
-  const group = groups.find((item) => item.id === active);
+  const group = groups.find((item) => item.id === active?.id);
   const camera = group?.cameras[cameraIndex];
   const imageUrl = camera ? webcamPreviewUrl(camera, viewIndex, openedAt) : undefined;
-  const panelWidth = Math.min(360, Math.max(0, size.width - 12));
-  const panelLeft = group ? Math.max(6, Math.min(size.width - panelWidth - 6, group.x * size.width + 18)) : 6;
-  const panelTop = group ? Math.max(6, Math.min(size.height - 390, group.y * size.height - 20)) : 6;
+  const panelStyle = group && active ? webcamPreviewPlacement(
+    size.width, size.height,
+    Math.max(0, Math.min(size.width, group.x * size.width + active.offsetX)),
+    Math.max(0, Math.min(size.height, group.y * size.height + active.offsetY)),
+  ) : undefined;
   return <div ref={host} className="webcam-overlay" aria-label="Current webcams">
     {error && <p className="webcam-message">{error}. Toggle webcams off/on to retry.</p>}
     {!catalog && !error && <p className="webcam-message">Loading camera locations…</p>}
@@ -71,20 +75,27 @@ export const WebcamOverlay = memo(function WebcamOverlay({ domain, viewport, vis
       onPointerEnter={(event) => {
         if (event.pointerType !== "mouse") return;
         cancelClose(); clearTimeout(hoverTimer.current);
-        hoverTimer.current = setTimeout(() => open(item.id), 160);
-      }} onPointerLeave={closeSoon} onFocus={(event) => {
+        const marker = event.currentTarget.getBoundingClientRect();
+        const offsetX = event.clientX - (marker.left + marker.width / 2);
+        const offsetY = event.clientY - (marker.top + marker.height / 2);
+        hoverTimer.current = setTimeout(() => open(item.id, offsetX, offsetY), 160);
+      }} onPointerLeave={(event) => {
+        if (event.pointerType === "mouse") closeSoon();
+      }} onFocus={(event) => {
         if (event.currentTarget.matches(":focus-visible")) open(item.id);
       }} onBlur={closeSoon}
       onPointerDown={(event) => { touch.current = event.pointerType !== "mouse"; }}
       onClick={(event) => {
-        if (touch.current && active !== item.id) { event.preventDefault(); open(item.id); }
+        if (touch.current && active?.id !== item.id) { event.preventDefault(); open(item.id); }
       }}>
       <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4l2-3h6l2 3h4v13H3Z" /><circle cx="12" cy="13" r="4" /></svg>
       {item.cameras.length > 1 && <span>{item.cameras.length}</span>}
     </a>)}
     {visible && group && camera && <section className="webcam-preview" aria-label="Webcam preview"
-      style={{ width: panelWidth, left: panelLeft, top: panelTop, maxHeight: Math.max(80, size.height - 12) }}
-      onPointerEnter={cancelClose} onPointerLeave={closeSoon} onFocus={cancelClose}
+      style={panelStyle}
+      onPointerEnter={cancelClose} onPointerLeave={(event) => {
+        if (event.pointerType === "mouse") closeSoon();
+      }} onFocus={cancelClose}
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) closeSoon(); }}
       onKeyDown={(event) => { if (event.key === "Escape") { clearTimeout(hoverTimer.current); setActive(null); } }}>
       <button className="webcam-close" type="button" aria-label="Close webcam preview" onClick={() => setActive(null)}>×</button>

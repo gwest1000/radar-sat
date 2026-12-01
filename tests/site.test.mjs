@@ -8,6 +8,27 @@ import { decodedVideoDimensionsError, selectHlsEngine, shouldWaitForSequentialSu
 import { appendLiveEdgeFrame } from "../app/live-edge-timeline.ts";
 import { pacificClock, dailyTrackPoints, pacificTrackClock } from "../app/pacific-time.ts";
 import { displayViewport, containsViewport, playbackProductForView, viewportPlacement } from "../app/display-viewport.ts";
+import { webcamPreviewPlacement } from "../app/webcam-data.ts";
+
+test("webcam previews keep clear of the pointer near map corners and in narrow views", () => {
+  for (const [width, height, x, y, side] of [
+    [1000, 640, 970, 620, "left"],
+    [1000, 640, 30, 20, "right"],
+    [1000, 640, 970, 20, "left"],
+    [1000, 640, 30, 620, "right"],
+    [350, 360, 180, 30, "below"],
+    [350, 360, 180, 330, "above"],
+  ]) {
+    const panel = webcamPreviewPlacement(width, height, x, y);
+    const top = panel.top ?? height - panel.bottom - panel.maxHeight;
+    assert.ok(panel.left >= 6 && panel.left + panel.width <= width - 6);
+    assert.ok(top >= 6 && top + panel.maxHeight <= height - 6);
+    if (side === "left") assert.ok(x - (panel.left + panel.width) >= 50);
+    if (side === "right") assert.ok(panel.left - x >= 50);
+    if (side === "below") assert.ok(top - y >= 50);
+    if (side === "above") assert.ok(y - top - panel.maxHeight >= 50);
+  }
+});
 
 test("presentation crops retain registered source and prebuilt coordinates", () => {
   const source = { left: 0, top: 0, width: 1, height: 1 };
