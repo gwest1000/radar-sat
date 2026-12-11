@@ -10,6 +10,7 @@ import {
   useState,
 } from "react";
 import Hls from "hls.js";
+import { bufferedFrameIndices } from "./timeline-buffer";
 
 import { decodedVideoDimensionsError, selectHlsEngine, shouldWaitForSequentialSurface } from "./video-playback-guard";
 import {
@@ -345,6 +346,10 @@ class SurfaceCache {
     return entry.value;
   }
 
+  hasPrepared(key: string): boolean {
+    return Boolean(this.entries.get(key)?.value);
+  }
+
   prepare(plan: VideoCompositeFramePlan): Promise<PreparedSurfaces> {
     const existing = this.entries.get(plan.cacheKey);
     if (existing) {
@@ -505,6 +510,7 @@ export function VideoCompositeStage({
   compositeMediaPath,
   nativeLoop = false,
   onFramePresented,
+  onBufferedFrames,
   onFailure,
   onLoopBoundary,
   style,
@@ -520,6 +526,7 @@ export function VideoCompositeStage({
   compositeMediaPath?: string;
   nativeLoop?: boolean;
   onFramePresented: (index: number) => void;
+  onBufferedFrames: (indices: number[]) => void;
   onFailure: (message: string) => void;
   onLoopBoundary?: () => void;
   style?: CSSProperties;
@@ -586,6 +593,38 @@ export function VideoCompositeStage({
     [plans, satelliteFilter],
   );
   const previousPlanRevisionRef = useRef(planRevision);
+  const requestBufferReportRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    let timer: number | undefined;
+    let last = "";
+    const report = () => {
+      timer = undefined;
+      const indices = bufferedFrameIndices(planFrames, video.buffered, (index) => {
+        const plan = plans[index];
+        return (plan.underlays.length === 0 && plan.overlays.length === 0)
+          || surfaceCache.hasPrepared(plan.cacheKey);
+      });
+      const key = indices.join(",");
+      if (key === last) return;
+      last = key;
+      onBufferedFrames(indices);
+    };
+    const schedule = () => {
+      if (timer === undefined) timer = window.setTimeout(report, 100);
+    };
+    requestBufferReportRef.current = schedule;
+    const events = ["progress", "loadeddata", "timeupdate", "seeked", "emptied"];
+    events.forEach((event) => video.addEventListener(event, schedule));
+    schedule();
+    return () => {
+      requestBufferReportRef.current = () => {};
+      events.forEach((event) => video.removeEventListener(event, schedule));
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [mediaUrl, onBufferedFrames, planFrames, plans, surfaceCache]);
 
   useLayoutEffect(() => { playingRef.current = playing; }, [playing]);
   useEffect(() => {
@@ -804,6 +843,7 @@ export function VideoCompositeStage({
         stage.dataset.surfaceCacheMegabytes = String(Math.round(surfaceBudgetBytes / 1024 / 1024));
       }
       onFramePresented(index);
+      requestBufferReportRef.current();
       // A paused page may have only MP4 metadata buffered. In that case a
       // manual seek briefly starts the muted decoder so it fetches and submits
       // the requested sample. Stop it on that first committed frame; the
@@ -820,7 +860,7 @@ export function VideoCompositeStage({
           }
           const pending = surfaces.prepare(candidate);
           if (offset === 1) nextPreparation = pending;
-          void pending.catch((reason) => {
+          void pending.then(() => requestBufferReportRef.current()).catch((reason) => {
             if (operationEpochRef.current === operationEpoch) fail(reason);
           });
         }
@@ -1049,6 +1089,7 @@ export function VideoCompositeStage({
       stage.dataset.surfaceBuilds = String(surfaceCache.builds);
       stage.dataset.surfaceCacheMegabytes = String(Math.round(surfaceBudgetBytes / 1024 / 1024));
       onFramePresented(index);
+      requestBufferReportRef.current();
       requestFrameRef.current();
       if (playingRef.current) {
         if (index === plans.length - 1 && !nativeLoop) scheduleLoop(index);
@@ -1140,6 +1181,7 @@ export function VideoCompositeStage({
           }
         });
         hls.on(Hls.Events.BUFFER_APPENDED, () => {
+          requestBufferReportRef.current();
           const stage = stageRef.current;
           if (stage) {
             stage.dataset.hlsState = "buffer-appended";
@@ -1152,6 +1194,7 @@ export function VideoCompositeStage({
             ).join(",");
           }
         });
+        hls.on(Hls.Events.BUFFER_FLUSHED, () => requestBufferReportRef.current());
         hls.loadSource(mediaUrl);
         hls.attachMedia(video);
         return () => hls.destroy();

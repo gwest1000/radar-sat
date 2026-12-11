@@ -7,6 +7,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -22,6 +23,7 @@ import { captureMapFrame, frameExportFilename } from "./frame-export";
 
 import { loadPointFrame, preloadPointFrame } from "./point-data";
 import { appendLiveEdgeFrame } from "./live-edge-timeline";
+import { timelineBufferBackground } from "./timeline-buffer";
 import {
   VideoCanvasProxyLayer,
   VideoCompositeFramePlan,
@@ -499,11 +501,13 @@ function StableMapImage({
   className,
   style,
   layerId,
+  onReady,
 }: {
   src: string;
   className: string;
   style: CSSProperties;
   layerId: string;
+  onReady?: (url: string) => void;
 }) {
   const [slots, setSlots] = useState<[string, string]>([src, src]);
   const [activeSlot, setActiveSlot] = useState(0);
@@ -530,6 +534,7 @@ function StableMapImage({
     // temporary preload object as well would let a long-running loop retain
     // many full-resolution satellite/radar frames and invite memory pressure.
     releasePreloadedImage(loadedSrc);
+    onReady?.(loadedSrc);
   };
 
   // Two persistent DOM images make the swap atomic: the decoded front raster
@@ -887,6 +892,11 @@ type ComposedLayer = {
   frame?: Frame;
   stageAligned?: boolean;
 };
+
+function isBufferRaster(layer: ComposedLayer): boolean {
+  // Match the dynamic playback gate; fires and coverage are non-blocking.
+  return Boolean(layer.frame) && layer.id !== "hotspots" && !layer.id.endsWith("coverage");
+}
 
 function rasterLayerId(
   recipeId: string,
@@ -3160,6 +3170,36 @@ export function RadarViewer() {
     videoTrack,
   ]);
   const anchorFrames = videoModeReady ? videoAnchorFrames : fallbackAnchorFrames;
+  const imageBuffer = useMemo(() => ({
+    urls: new Set<string>(),
+    frames: new Map<number, string[]>(),
+  }), [anchorFrames, catalogBase, liveEdgeDomain, optionalLayers, product]);
+  const bufferSource = videoModeReady ? videoPlans : imageBuffer;
+  const activeBufferSource = useRef(bufferSource);
+  useLayoutEffect(() => {
+    activeBufferSource.current = bufferSource;
+    timelineRangeRef.current?.style.removeProperty("--timeline-buffer");
+  }, [bufferSource]);
+  const paintBuffer = useCallback((indices: number[]) => {
+    if (activeBufferSource.current !== bufferSource) return;
+    const slider = timelineRangeRef.current;
+    const fill = timelineBufferBackground(indices, anchorFrames.length);
+    if (slider && slider.style.getPropertyValue("--timeline-buffer") !== fill) {
+      slider.style.setProperty("--timeline-buffer", fill);
+    }
+  }, [anchorFrames.length, bufferSource]);
+  const paintImageBuffer = useCallback(() => {
+    const indices: number[] = [];
+    for (const [index, urls] of imageBuffer.frames) {
+      if (urls.every((url) => imageBuffer.urls.has(url))) indices.push(index);
+    }
+    paintBuffer(indices);
+  }, [imageBuffer, paintBuffer]);
+  const onImageReady = useCallback((url: string) => {
+    if (imageBuffer.urls.has(url)) return;
+    imageBuffer.urls.add(url);
+    paintImageBuffer();
+  }, [imageBuffer, paintImageBuffer]);
 
   const liveEdgeState = useMemo(() => {
     if (!permitsLiveEdgeReplacement(playbackVideoManifest)
@@ -3264,6 +3304,22 @@ export function RadarViewer() {
   const isAnimating = playing && pageVisible && anchorFrames.length > 1;
   const anchor = anchorFrames[currentFrameIndex];
   const displayAnchor = showLiveEdge && liveEdgeState.anchor ? liveEdgeState.anchor : anchor;
+  const composedLayers = useMemo(() => (
+    anchor && product && liveEdgeDomain
+      ? composeLayers(product, liveEdgeDomain, anchor, catalogBase, optionalLayers, effectiveRangeHours > 24)
+      : []
+  ), [anchor, product, liveEdgeDomain, catalogBase, optionalLayers, effectiveRangeHours]);
+  useEffect(() => {
+    if (videoModeReady || !anchor) return;
+    const urls = composedLayers.filter(isBufferRaster).map((layer) => layer.url);
+    if (!urls.length) return;
+    imageBuffer.frames.set(currentFrameIndex, urls);
+    const visible = mapStageRef.current?.querySelectorAll<HTMLImageElement>('img[data-buffer-state="active"]');
+    visible?.forEach((image) => {
+      if (image.complete && image.naturalWidth > 0 && urls.includes(image.src)) imageBuffer.urls.add(image.src);
+    });
+    paintImageBuffer();
+  }, [anchor, composedLayers, currentFrameIndex, imageBuffer, paintImageBuffer, videoModeReady]);
   const stormVideoKey = videoModeReady && playbackVideoManifest
     ? `${product?.id}/${playbackVideoManifest.generation}/${playbackVideoManifest.media.path}` : undefined;
   useEffect(() => {
@@ -3774,19 +3830,14 @@ export function RadarViewer() {
         effectiveRangeHours > 24,
       );
       return {
+        index,
         // Satellite, radar, smoke, model and lightning rasters must be decoded
         // before the display clock moves. In particular, advancing without a
         // ready lightning raster makes the two-slot image buffer retain an
         // older overlay for several fast frames. Fire and coverage remain
         // non-blocking: fire changes slowly, while the radar/ptype data raster
         // is authoritative for the coverage observation.
-        criticalUrls: layers
-          .filter((layer) => (
-            layer.frame
-            && layer.id !== "hotspots"
-            && !layer.id.endsWith("coverage")
-          ))
-          .map((layer) => layer.url),
+        criticalUrls: layers.filter(isBufferRaster).map((layer) => layer.url),
         lightningUrls: layers
           .filter((layer) => layer.frame && LIGHTNING_CONTROLLERS.has(layer.id))
           .map((layer) => layer.url),
@@ -3803,7 +3854,13 @@ export function RadarViewer() {
       // the wire, so keep three timestamps ready without starting three copies
       // of the much larger satellite and radar backgrounds.
       if (index < 2) {
-        candidate.criticalUrls.forEach((url) => void preloadImageFrame(url, index === 0 ? "high" : "low"));
+        if (candidate.criticalUrls.length) imageBuffer.frames.set(candidate.index, candidate.criticalUrls);
+        candidate.criticalUrls.forEach((url) => {
+          void preloadImageFrame(url, index === 0 ? "high" : "low").then((loaded) => {
+            if (loaded) onImageReady(url);
+            else if (imageBuffer.urls.delete(url)) paintImageBuffer();
+          });
+        });
       } else {
         candidate.lightningUrls.forEach((url) => void preloadImageFrame(url, "low"));
       }
@@ -3818,6 +3875,12 @@ export function RadarViewer() {
         lookahead[0].criticalUrls.map((url) => preloadImageFrame(url, "high")),
       );
       if (cancelled) return;
+      ready.forEach((loaded, index) => {
+        const url = lookahead[0].criticalUrls[index];
+        if (loaded) imageBuffer.urls.add(url);
+        else imageBuffer.urls.delete(url);
+      });
+      paintImageBuffer();
       if (ready.some((loaded) => !loaded) && attempt < PLAYBACK_IMAGE_RETRIES) {
         timer = window.setTimeout(
           () => { void advanceWhenReady(attempt + 1); },
@@ -3842,8 +3905,11 @@ export function RadarViewer() {
     domain,
     effectiveRangeHours,
     isAnimating,
+    imageBuffer,
     liveEdgeDomain,
     optionalLayers,
+    onImageReady,
+    paintImageBuffer,
     product,
     speed,
     videoModeReady,
@@ -3890,16 +3956,6 @@ export function RadarViewer() {
 
   const isLayerEnabled = (recipe: ProductLayer) =>
     isProductLayerEnabled(recipe, optionalLayers, product.layers);
-  const composedLayers = anchor
-    ? composeLayers(
-        product,
-        liveEdgeDomain,
-        anchor,
-        catalogBase,
-        optionalLayers,
-        effectiveRangeHours > 24,
-      )
-    : [];
   const activeVideoProxyLayers = videoModeReady && videoPlans[currentFrameIndex]
     ? selectedProxyLayers(
         videoPlans[currentFrameIndex].frame.proxyLayers,
@@ -4189,6 +4245,7 @@ export function RadarViewer() {
               ref={timelineRangeRef}
               className="timeline-range"
               aria-label="Loop frame"
+              title={videoModeReady ? "Light grey: buffered frames" : "Light grey: loaded map images"}
               type="range"
               min={0}
               max={Math.max(0, anchorFrames.length - 1)}
@@ -4258,6 +4315,7 @@ export function RadarViewer() {
                 compositeMediaPath={activeComposite?.media.path}
                 nativeLoop={activeComposite?.nativeLoop}
                 onFramePresented={handleVideoFramePresented}
+                onBufferedFrames={paintBuffer}
                 onFailure={handleActiveVideoFailure}
                 onLoopBoundary={handleVideoLoopBoundary}
                 key={`${product.id}-${playbackVideoManifest.layerId}-${playbackVideoManifest.track}-${effectiveRangeHours}h-${playbackVideoManifest.width}x${playbackVideoManifest.height}-${activeComposite ? `composite:${activeComposite.id}:${activeComposite.media.path}` : "dynamic"}`}
@@ -4266,6 +4324,7 @@ export function RadarViewer() {
               <StableMapImage
                 className="map-layer"
                 src={layer.url}
+                onReady={isBufferRaster(layer) ? onImageReady : undefined}
                 layerId={layer.renderId ?? layer.id}
                 key={`${product.id}-${layer.id}`}
                 style={{

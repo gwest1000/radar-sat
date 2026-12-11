@@ -9,6 +9,21 @@ import { appendLiveEdgeFrame } from "../app/live-edge-timeline.ts";
 import { pacificClock, dailyTrackPoints, pacificTrackClock } from "../app/pacific-time.ts";
 import { displayViewport, containsViewport, playbackProductForView, viewportPlacement } from "../app/display-viewport.ts";
 import { webcamPreviewPlacement } from "../app/webcam-data.ts";
+import { bufferedFrameIndices, timelineBufferBackground } from "../app/timeline-buffer.ts";
+
+test("timeline buffer distinguishes gaps, long final holds, and pending overlays", () => {
+  const frames = [2, 2.2, 2.4, 2.6].map((ptsSeconds, index) => ({
+    ptsSeconds, durationSeconds: index === 3 ? 0.8 : 0.2,
+  }));
+  const ranges = [[2.001, 2.4], [2.6, 2.82]];
+  const buffered = { length: ranges.length, start: (i) => ranges[i][0], end: (i) => ranges[i][1] };
+  assert.deepEqual(bufferedFrameIndices(frames, buffered), [0, 1, 3]);
+  assert.deepEqual(bufferedFrameIndices(frames, buffered, (i) => i !== 1), [0, 3]);
+  assert.equal(timelineBufferBackground([0, 1, 3], frames.length),
+    "linear-gradient(to right, #aeb7bd 0% 50%, #3d474f 50% 83.333%, #aeb7bd 83.333% 100%)");
+  assert.equal(timelineBufferBackground([], frames.length), "#3d474f");
+  assert.equal(timelineBufferBackground([0, 1, 2, 3], frames.length), "#aeb7bd");
+});
 
 test("webcam previews keep clear of the pointer near map corners and in narrow views", () => {
   for (const [width, height, x, y, side] of [
