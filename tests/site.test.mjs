@@ -408,7 +408,7 @@ test("uses an atomic H.264 compositor for complete live and archive profiles", a
   const compositor = await readFile(new URL("../app/video-composite-stage.tsx", import.meta.url), "utf8");
   const styles = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
   assert.doesNotMatch(viewer, /VIDEO_PILOT_LAYERS/);
-  assert.match(viewer, /effectiveRangeHours === 24[\s\S]*?\? "day"[\s\S]*?: effectiveRangeHours > 24[\s\S]*?\? "archive"[\s\S]*?: "live"/);
+  assert.match(viewer, /sourceRangeHours === 24[\s\S]*?\? "day"[\s\S]*?: sourceRangeHours > 24[\s\S]*?\? "archive"[\s\S]*?: "live"/);
   assert.match(viewer, /videoProfiles\?\.\[product\.id\]\?\.\[videoLayerId\]\?\.\[videoTrack\]/);
   assert.match(viewer, /videoPlans\.length === videoAnchorFrames\.length/);
   assert.match(viewer, /proxy\.width !== playbackVideoManifest\.width/);
@@ -1292,4 +1292,21 @@ test("Safari image exports preserve colour filtering order and alpha", async () 
   const identity = new Uint8ClampedArray([40, 180, 220, 0]);
   applyColourFilter(identity, "saturate(1) brightness(1) contrast(1)");
   assert.deepEqual([...identity], [40, 180, 220, 0]);
+});
+
+
+test("short windows reuse the 24-hour media timestamps instead of rebasing to zero", async () => {
+  const { selectVideoFrames, videoFrameAtMediaTime } = await import("../app/video-loop.ts");
+  const start = Date.UTC(2026, 11, 18);
+  const frames = Array.from({ length: 49 }, (_unused, i) => ({
+    ptsSeconds: i / 5,
+    validTime: new Date(start + i * 30 * 60_000).toISOString(),
+  }));
+  for (const hours of [6, 12, 24]) {
+    const plan = selectVideoFrames({ frames }, hours);
+    assert.equal(plan[0], frames[48 - 2 * hours]);
+    assert.equal(plan.at(-1), frames[48]);
+    assert.equal(videoFrameAtMediaTime(plan, plan[0].ptsSeconds), 0);
+    assert.equal(videoFrameAtMediaTime(plan, frames[48].ptsSeconds), plan.length - 1);
+  }
 });

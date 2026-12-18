@@ -213,6 +213,7 @@ type SiteConfig = {
 };
 
 const RANGE_OPTIONS = [3, 6, 12, 24, 168];
+const SHARED_DAY_LOOP_PRODUCTS = new Set(["north-america-overlay", "north-pacific-overlay"]);
 const REGION_MENU_BOTTOM_TO_TOP = [
   "bc-south-coast-overlay",
   "bc-southwest-overlay",
@@ -1332,6 +1333,15 @@ function actualSourceTime(layerId: string, frame: Frame): string {
   return frame.validTime;
 }
 
+function compositeFreshnessMinutes(rangeHours: number, productId?: string): number {
+  if (productId === "north-pacific-overlay" && rangeHours === 168) return 200;
+  // These two encodes normally refresh hourly. A 6h or 12h viewport does
+  // not make its shared source stale sooner.
+  if (rangeHours === 24 && SHARED_DAY_LOOP_PRODUCTS.has(productId ?? "")) return 75;
+  return COMPOSITE_FRESHNESS_MINUTES[rangeHours]
+    ?? Math.max(20, Math.ceil(rangeHours / 24) * 10);
+}
+
 function compositeProfileFreshEnough(
   pointer: CompositeProfilePointer | null | undefined,
   fallbackFrames: readonly Frame[],
@@ -1347,10 +1357,7 @@ function compositeProfileFreshEnough(
     : NaN;
   const compositeNewest = Date.parse(pointer.endSourceTime);
   if (!Number.isFinite(imageNewest) || !Number.isFinite(compositeNewest)) return false;
-  const pacificArchive = rangeHours === 168
-    && ["north-pacific-overlay"].includes(productId ?? "");
-  const allowanceMinutes = pacificArchive ? 200 : (COMPOSITE_FRESHNESS_MINUTES[rangeHours]
-    ?? Math.max(20, Math.ceil(rangeHours / 24) * 10));
+  const allowanceMinutes = compositeFreshnessMinutes(rangeHours, productId);
   return imageNewest - compositeNewest
     <= allowanceMinutes * 60_000 + SAME_SLOT_TOLERANCE_MS;
 }
@@ -1376,7 +1383,9 @@ function publishedPrebuiltCombos(
   const seen = new Set<string>();
   return [...sidecars, ...bundles].flatMap(({ anchor, track, pointer, legacy }) => {
     const key = `${anchor}/${pointer.rangeHours}/${pointer.presetId}`;
-    if (pointer.compositeKind === "hybrid-prefix" || seen.has(key) || pointer.rangeHours > (product.maxHours ?? 168)) return [];
+    if (pointer.compositeKind === "hybrid-prefix" || seen.has(key)
+      || (SHARED_DAY_LOOP_PRODUCTS.has(product.id) && pointer.rangeHours < 24)
+      || pointer.rangeHours > (product.maxHours ?? 168)) return [];
     seen.add(key);
     const selected = new Set(pointer.bakedLayerIds ?? pointer.layerIds);
     const labels = product.layers.filter((layer) => selected.has(layer.id) && layer.optional && !layer.enabledWith)
@@ -2318,10 +2327,17 @@ export function RadarViewer() {
     () => product ? activeAnchorLayer(product, optionalLayers) : "",
     [optionalLayers, product],
   );
-  const effectiveRangeHours = Math.min(rangeHours, product?.maxHours ?? 168);
-  const videoTrack = effectiveRangeHours === 24
+  // Broad views share one rolling 24h encode. BC keeps its native short loops.
+  const broadSharedLoop = SHARED_DAY_LOOP_PRODUCTS.has(product?.id ?? "");
+  const effectiveRangeHours = Math.min(
+    broadSharedLoop ? Math.max(6, rangeHours) : rangeHours,
+    product?.maxHours ?? 168,
+  );
+  const sourceRangeHours = broadSharedLoop && effectiveRangeHours < 24 ? 24 : effectiveRangeHours;
+  const clippedSharedLoop = sourceRangeHours !== effectiveRangeHours;
+  const videoTrack = sourceRangeHours === 24
     ? "day"
-    : effectiveRangeHours > 24
+    : sourceRangeHours > 24
       ? "archive"
       : "live";
   const videoLayerId = activeAnchorId;
@@ -2375,26 +2391,26 @@ export function RadarViewer() {
     ? matchingCompositeProfile(
         compositeProfilePointers,
         enabledVideoLayerIds,
-        effectiveRangeHours,
+        sourceRangeHours,
       )
     : null;
   const hybridCompositePointerCandidate = product && videoLayerId
     ? matchingHybridCompositeProfile(
         compositeProfilePointers,
         enabledVideoLayerIds,
-        effectiveRangeHours,
+        sourceRangeHours,
       )
     : null;
   const publishedCombo = exactCompositePointerCandidate ?? hybridCompositePointerCandidate;
   const publishedComboEndTime = publishedCombo?.endSourceTime;
-  const publishedComboFresh = compositeProfileFreshEnough(publishedCombo, fallbackAnchorFrames, activeAnchorId, effectiveRangeHours, product?.id);
+  const publishedComboFresh = compositeProfileFreshEnough(publishedCombo, fallbackAnchorFrames, activeAnchorId, sourceRangeHours, product?.id);
   const exactCompositeProfileKey = exactCompositePointerCandidate && product && videoLayerId
     ? compositeProfileFailureKey(
         product.id,
         videoLayerId,
         videoTrack,
         exactCompositePointerCandidate.presetId,
-        effectiveRangeHours,
+        sourceRangeHours,
         exactCompositePointerCandidate.generation,
       )
     : "";
@@ -2404,7 +2420,7 @@ export function RadarViewer() {
         videoLayerId,
         videoTrack,
         hybridCompositePointerCandidate.presetId,
-        effectiveRangeHours,
+        sourceRangeHours,
         hybridCompositePointerCandidate.generation,
       )
     : "";
@@ -2418,7 +2434,7 @@ export function RadarViewer() {
         exactCompositePointerCandidate,
         fallbackAnchorFrames,
         activeAnchorId,
-        effectiveRangeHours,
+        sourceRangeHours,
         product?.id,
       ),
     } : null,
@@ -2429,7 +2445,7 @@ export function RadarViewer() {
         hybridCompositePointerCandidate,
         fallbackAnchorFrames,
         activeAnchorId,
-        effectiveRangeHours,
+        sourceRangeHours,
         product?.id,
       ),
     } : null,
@@ -2438,7 +2454,7 @@ export function RadarViewer() {
   const compositePointer = selectedCompositeProfile?.pointer ?? null;
   const compositeProfileKey = selectedCompositeProfile?.failureKey ?? "";
   const compositePointerKey = compositePointer
-    ? `${product?.id}/${videoLayerId}/${videoTrack}/${compositePointer.presetId}/${effectiveRangeHours}h/${compositePointer.generation}/${compositePointer.manifestPath}`
+    ? `${product?.id}/${videoLayerId}/${videoTrack}/${compositePointer.presetId}/${sourceRangeHours}h/${compositePointer.generation}/${compositePointer.manifestPath}`
     : "";
   const videoPointer = product && videoLayerId
     ? catalog?.videoProfiles?.[product.id]?.[videoLayerId]?.[videoTrack]
@@ -2525,7 +2541,7 @@ export function RadarViewer() {
         || manifest.layerId !== videoLayerId
         || manifest.track !== videoTrack
         || manifest.presetId !== compositePointer.presetId
-        || manifest.rangeHours !== effectiveRangeHours
+        || manifest.rangeHours !== sourceRangeHours
         || !sameLayerSet(manifest.layerIds, compositePointer.layerIds)
         || (manifest.compositeKind ?? "exact") !== (compositePointer.compositeKind ?? "exact")
         || (
@@ -2585,7 +2601,7 @@ export function RadarViewer() {
     compositePointer,
     compositePointerKey,
     compositeProfileKey,
-    effectiveRangeHours,
+    sourceRangeHours,
     enabledVideoLayerIds,
     failedCompositeProfiles,
     playing,
@@ -2604,17 +2620,17 @@ export function RadarViewer() {
       && pending.layerId === videoLayerId
       && pending.track === videoTrack
       && pending.presetId === compositePointer.presetId
-      && pending.rangeHours === effectiveRangeHours
+      && pending.rangeHours === sourceRangeHours
     ) return;
     pendingCompositeManifestRef.current = null;
     setPendingCompositeManifest(null);
-  }, [compositePointer, compositePointerKey, effectiveRangeHours, product?.id, videoLayerId, videoTrack]);
+  }, [compositePointer, compositePointerKey, sourceRangeHours, product?.id, videoLayerId, videoTrack]);
 
   const compositePointerFreshEnough = compositeProfileFreshEnough(
     compositePointer,
     fallbackAnchorFrames,
     activeAnchorId,
-    effectiveRangeHours,
+    sourceRangeHours,
     product?.id,
   );
 
@@ -2657,10 +2673,9 @@ export function RadarViewer() {
       : NaN;
     const compositeNewest = Date.parse(loadedCompositeManifest.endSourceTime);
     if (!Number.isFinite(imageNewest) || !Number.isFinite(compositeNewest)) return false;
-    const allowanceMinutes = COMPOSITE_FRESHNESS_MINUTES[effectiveRangeHours]
-      ?? Math.max(20, Math.ceil(effectiveRangeHours / 24) * 10);
+    const allowanceMinutes = compositeFreshnessMinutes(sourceRangeHours, product?.id);
     return imageNewest - compositeNewest <= allowanceMinutes * 60_000 + SAME_SLOT_TOLERANCE_MS;
-  }, [activeAnchorId, effectiveRangeHours, fallbackAnchorFrames, loadedCompositeManifest]);
+  }, [activeAnchorId, sourceRangeHours, fallbackAnchorFrames, loadedCompositeManifest, product?.id]);
 
   const loadedCompositeProfileKey = loadedCompositeManifest
     ? compositeProfileFailureKey(
@@ -2687,7 +2702,7 @@ export function RadarViewer() {
       && loadedCompositeManifest.productId === product?.id
       && loadedCompositeManifest.layerId === videoLayerId
       && loadedCompositeManifest.track === videoTrack
-      && loadedCompositeManifest.rangeHours === effectiveRangeHours
+      && loadedCompositeManifest.rangeHours === sourceRangeHours
       && canRetainLoadedComposite(
         loadedCompositeManifest,
         selectedCompositePresetId ? { presetId: selectedCompositePresetId } : null,
@@ -2710,7 +2725,7 @@ export function RadarViewer() {
     compositeFreshEnough,
     selectedCompositePresetId,
     enabledVideoLayerIds,
-    effectiveRangeHours,
+    sourceRangeHours,
     failedCompositeProfiles,
     loadedCompositeProfileKey,
     loadedCompositeManifest,
@@ -2950,12 +2965,12 @@ export function RadarViewer() {
         id: `${activeExactComposite.presetId}:${activeExactComposite.renditionId}`,
         media: activeExactComposite.manifest.media,
         mediaViewport: activeExactComposite.manifest.mediaViewport ?? FULL_VIEWPORT,
-        nativeLoop: activeExactComposite.manifest.transport === "progressive-mp4",
+        nativeLoop: !clippedSharedLoop && activeExactComposite.manifest.transport === "progressive-mp4",
         compositeKind: activeCompositeKind,
       }
     : legacyDefaultComposite
       ? { ...legacyDefaultComposite, nativeLoop: false, compositeKind: "exact" as const }
-      : undefined, [activeCompositeKind, activeExactComposite, legacyDefaultComposite]);
+      : undefined, [activeCompositeKind, activeExactComposite, clippedSharedLoop, legacyDefaultComposite]);
   const activeCompositeKey = activeExactComposite ? exactCompositeKey : candidateDefaultCompositeKey;
   const playbackVideoManifest = useMemo<VideoLoopManifest | null>(() => (
     activeExactComposite?.manifest
@@ -2969,11 +2984,11 @@ export function RadarViewer() {
   ), [activeExactComposite, candidateVideoManifest, legacyDefaultComposite]);
   const videoManifestFrames = useMemo(
     () => playbackVideoManifest
-      ? activeExactComposite
+      ? activeExactComposite && !clippedSharedLoop
         ? playbackVideoManifest.frames
         : selectVideoFrames(playbackVideoManifest, effectiveRangeHours)
       : [],
-    [activeExactComposite, effectiveRangeHours, playbackVideoManifest],
+    [activeExactComposite, clippedSharedLoop, effectiveRangeHours, playbackVideoManifest],
   );
   const videoAnchorFrames = useMemo<Frame[]>(() => videoManifestFrames.map((frame) => ({
     validTime: frame.validTime,
@@ -3112,7 +3127,7 @@ export function RadarViewer() {
       && loadedCompositeManifest.layerId === videoLayerId
       && loadedCompositeManifest.track === videoTrack
       && loadedCompositeManifest.presetId === compositePointer.presetId
-      && loadedCompositeManifest.rangeHours === effectiveRangeHours
+      && loadedCompositeManifest.rangeHours === sourceRangeHours
     );
     const compositeUnavailable = !compositePointer
       || failedCompositeProfiles.includes(compositeProfileKey)
@@ -3156,7 +3171,7 @@ export function RadarViewer() {
     compositeFreshEnough,
     compositePointer,
     compositeProfileKey,
-    effectiveRangeHours,
+    sourceRangeHours,
     failedCompositeProfiles,
     failedVideoProfiles,
     loadedCompositeManifest,
@@ -3285,8 +3300,9 @@ export function RadarViewer() {
     .join(" · "), [liveEdgeState.layers]);
 
   const availableRangeOptions = useMemo(
-    () => RANGE_OPTIONS.filter((hours) => hours <= (product?.maxHours ?? 168)),
-    [product?.maxHours],
+    () => RANGE_OPTIONS.filter((hours) => (!broadSharedLoop || hours >= 6)
+      && hours <= (product?.maxHours ?? 168)),
+    [broadSharedLoop, product?.maxHours],
   );
   const rangeMenuOptions = useMemo(
     () => [...availableRangeOptions].reverse(),
